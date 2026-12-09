@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GPU Hardware Stability Test</title>
+<style>body{background:#111;color:#0f0;font:16px/1.5 Consolas,monospace;margin:0;padding:12px}
+canvas{width:320px;height:180px;display:inline-block;border:1px solid #333}</style>
+</head>
+<body>
+<h3>GPU 硬件稳定性测试（WebGL 计算负载）</h3>
+<div id="stat">初始化中…</div>
+<div id="wrap"></div>
+<script>
+const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
+
+// Heavy fragment shader: transcendental + ALU mix, output folded into a colour.
+const FS = `
+precision highp float;
+uniform float uSeed;
+uniform vec2  uRes;
+void main(){
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float acc = 0.0;
+  float x = uv.x * 3.7 + uSeed;
+  float y = uv.y * 4.1 - uSeed;
+  for (int i = 0; i < 256; i++) {
+    x = sin(x * 1.0007 + y * 0.5003) * 1.3 + 0.11;
+    y = cos(y * 1.0011 - x * 0.4997) * 1.3 - 0.07;
+    acc += sqrt(abs(x * y)) + inversesqrt(abs(x) + 1.0) + exp(-abs(y)) * 0.5;
+  }
+  float v = fract(acc * 0.0009765625);
+  gl_FragColor = vec4(v, fract(v * 7.0), fract(v * 13.0), 1.0);
+}`;
+
+function compile(gl, type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const CANVAS = parseInt(new URLSearchParams(location.search).get('ctx') || '4', 10);
+const CW = parseInt(new URLSearchParams(location.search).get('w') || '1600', 10);
+const CH = parseInt(new URLSearchParams(location.search).get('h') || '900', 10);
+const ctxs = [];
+const accums = new Array(CANVAS).fill(0);
+
+function initOne(i) {
+  const cv = document.createElement('canvas');
+  cv.width = CW; cv.height = CH;
+  document.getElementById('wrap').appendChild(cv);
+  const gl = cv.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
+          || cv.getContext('webgl',  { antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+  if (!gl) throw new Error('canvas ' + i + ': no WebGL context');
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  return {
+    gl, prog,
+    uSeed: gl.getUniformLocation(prog, 'uSeed'),
+    uRes:  gl.getUniformLocation(prog, 'uRes'),
+    px: new Uint8Array(4)
+  };
+}
+
+try {
+  for (let i = 0; i < CANVAS; i++) ctxs.push(initOne(i));
+  const dbg = ctxs[0].gl.getExtension('WEBGL_debug_renderer_info');
+  document.getElementById('stat').textContent =
+    'READY contexts=' + ctxs.length +
+    ' renderer=' + (dbg ? ctxs[0].gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : ctxs[0].gl.getParameter(ctxs[0].gl.RENDERER));
+  const el = document.createElement('div');
+  el.id = 'renderer';
+  el.textContent = 'GLRENDERER=' + (dbg ? ctxs[0].gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'n/a');
+  document.body.appendChild(el);
+} catch (e) {
+  document.getElementById('stat').textContent = 'ERROR: ' + e.message;
+}
+
+let frames = 0;
+const t0 = performance.now();
+function tick() {
+  const now = performance.now();
+  const seed = (now * 0.001) % 1000;
+  for (let i = 0; i < ctxs.length; i++) {
+    const c = ctxs[i], gl = c.gl;
+    gl.uniform1f(c.uSeed, seed + i * 0.37);
+    gl.uniform2f(c.uRes, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, c.px); // force sync + readback each frame
+    accums[i] = (accums[i] + c.px[0]) % 100000;
+  }
+  frames++;
+  if (frames % 20 === 0) {
+    const el = Math.round((now - t0) / 1000);
+    document.getElementById('stat').textContent =
+      'STRESSING contexts=' + ctxs.length + ' frames=' + frames + ' elapsed=' + el + 's acc=' + accums.join(',');
+  }
+  requestAnimationFrame(tick);
+}
+if (ctxs.length) requestAnimationFrame(tick);
+</script>
+</body>
+</html>

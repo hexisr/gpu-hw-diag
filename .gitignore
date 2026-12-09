@@ -1,0 +1,5 @@
+dist/
+*.exe
+*.err
+*.out
+ngc-backup-*/
